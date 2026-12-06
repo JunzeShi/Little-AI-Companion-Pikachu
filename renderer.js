@@ -61,6 +61,7 @@ const elements = {
   petName: document.querySelector('#pet-name'),
   userName: document.querySelector('#user-name'),
   modelProvider: document.querySelector('#model-provider'),
+  endpointLabel: document.querySelector('#api-endpoint-label'),
   providerHint: document.querySelector('#provider-hint'),
   modelTokenSettings: document.querySelector('#model-token-settings'),
   configureModelToken: document.querySelector('#configure-model-token'),
@@ -964,22 +965,55 @@ const providerHints = {
   bionic: 'Start the Local Model API in Bionic.',
   lmStudio: 'Start the server in LM Studio’s Developer tab. Add a token if Require Authentication is enabled.',
   ollama: 'Start Ollama and download a local model. The standard local server works without a token.',
+  deepSeek: 'Uses DeepSeek’s official HTTPS API. Chat content goes to DeepSeek; screen awareness stays disabled.',
   custom: 'Enter an OpenAI-compatible API address on this Mac.'
 };
 let modelLookup = 0;
+let modelTokenStatusLookup = 0;
 
 function showModelProfile() {
   const provider = elements.modelProvider.value;
   const profile = config.modelProfiles[provider];
+  const deepSeek = provider === 'deepSeek';
   elements.endpoint.value = profile.endpoint;
+  elements.endpoint.readOnly = deepSeek;
+  elements.endpoint.placeholder = deepSeek ? 'https://api.deepseek.com' : 'http://127.0.0.1:1234/v1';
+  elements.endpointLabel.textContent = deepSeek ? 'DeepSeek API address' : 'Local API address';
   elements.model.replaceChildren(new Option(profile.model || 'Detect models…', profile.model));
   elements.providerHint.textContent = providerHints[provider];
-  elements.modelTokenSettings.hidden = provider !== 'lmStudio' && provider !== 'ollama';
-  elements.modelTokenStatus.textContent = '';
+  elements.modelTokenSettings.hidden = !['lmStudio', 'ollama', 'deepSeek'].includes(provider);
+  elements.configureModelToken.textContent = deepSeek ? 'Manage API key…' : 'Manage API token…';
+  void refreshModelTokenStatus();
 }
 
 function draftModelConnection() {
   return { modelProvider: elements.modelProvider.value, endpoint: elements.endpoint.value.trim() };
+}
+
+async function refreshModelTokenStatus() {
+  const lookup = ++modelTokenStatusLookup;
+  const provider = elements.modelProvider.value;
+  const connection = draftModelConnection();
+  if (!['lmStudio', 'ollama', 'deepSeek'].includes(provider)) {
+    elements.modelTokenStatus.textContent = '';
+    return;
+  }
+  elements.modelTokenStatus.textContent = 'Checking secure storage…';
+  try {
+    const result = await companion.modelTokenStatus(connection);
+    if (lookup !== modelTokenStatusLookup) return;
+    if (result.saved) {
+      elements.modelTokenStatus.textContent = 'Key stored in this Mac’s Keychain.';
+    } else if (provider === 'deepSeek') {
+      elements.modelTokenStatus.textContent = 'Add your DeepSeek API key here to connect.';
+    } else if (provider === 'ollama') {
+      elements.modelTokenStatus.textContent = 'No token saved. Standard local Ollama does not need one.';
+    } else {
+      elements.modelTokenStatus.textContent = 'No token saved. Add one only if LM Studio authentication is enabled.';
+    }
+  } catch (error) {
+    if (lookup === modelTokenStatusLookup) elements.modelTokenStatus.textContent = error.message;
+  }
 }
 
 async function refreshModels(useSavedConnection = false) {
@@ -989,26 +1023,30 @@ async function refreshModels(useSavedConnection = false) {
   const isSaved = connection.modelProvider === config.modelProvider && connection.endpoint === config.endpoint;
   const setModelStatus = (ready, label) => { if (isSaved && !isReplying) setConnection(ready, label); };
   elements.detect.disabled = true;
-  elements.modelStatus.textContent = 'Connecting to your local model…';
+  elements.modelStatus.textContent = connection.modelProvider === 'deepSeek' ? 'Connecting to DeepSeek…' : 'Connecting to your local model…';
   try {
     const models = await companion.listModels(connection);
     if (lookup !== modelLookup) return;
     elements.model.replaceChildren();
     if (!models.length) {
       elements.model.add(new Option('No models available', ''));
-      elements.modelStatus.textContent = 'Connected. Load or download a model in the selected server, then detect again.';
-      setModelStatus(true, 'Server ready · no model');
+      elements.modelStatus.textContent = connection.modelProvider === 'deepSeek'
+        ? 'DeepSeek connected, but it did not return any models.'
+        : 'Connected. Load or download a model in the selected server, then detect again.';
+      setModelStatus(true, connection.modelProvider === 'deepSeek' ? 'DeepSeek ready' : 'Server ready · no model');
       return;
     }
     for (const model of models) elements.model.add(new Option(model, model));
     elements.model.value = models.includes(previous) ? previous : models[0];
-    elements.modelStatus.textContent = `${models.length} model${models.length === 1 ? '' : 's'} found on this computer.`;
-    setModelStatus(true, 'Local model ready');
+    elements.modelStatus.textContent = connection.modelProvider === 'deepSeek'
+      ? `${models.length} model${models.length === 1 ? '' : 's'} available from DeepSeek.`
+      : `${models.length} model${models.length === 1 ? '' : 's'} found on this computer.`;
+    setModelStatus(true, connection.modelProvider === 'deepSeek' ? 'DeepSeek ready' : 'Local model ready');
   } catch (error) {
     if (lookup !== modelLookup) return;
     elements.model.replaceChildren(new Option(previous || 'Could not connect', previous));
     elements.modelStatus.textContent = error.message;
-    setModelStatus(false, 'Check local server');
+    setModelStatus(false, connection.modelProvider === 'deepSeek' ? 'Check DeepSeek key' : 'Check local server');
   } finally {
     if (lookup === modelLookup) elements.detect.disabled = false;
   }
@@ -1068,8 +1106,8 @@ elements.form.addEventListener('submit', async (event) => {
     history.push({ role: 'assistant', content: answer });
     showPetBubble(`Here you go${userAddress()}.`, 2800);
     petEvent('complete', 2100);
-    const toolLabels = { calculator: 'Calculated locally', timer: 'Timer updated', stopwatch: 'Stopwatch updated', pomodoro: 'Pomodoro updated', translate: 'Translated locally' };
-    setConnection(true, toolLabels[result.toolUsed] || (result.searched ? 'Local answer · web sources' : 'Local model ready'));
+    const toolLabels = { calculator: 'Calculated locally', timer: 'Timer updated', stopwatch: 'Stopwatch updated', pomodoro: 'Pomodoro updated', translate: config.modelProvider === 'deepSeek' ? 'Translated with DeepSeek' : 'Translated locally' };
+    setConnection(true, toolLabels[result.toolUsed] || (config.modelProvider === 'deepSeek' ? 'DeepSeek ready' : result.searched ? 'Local answer · web sources' : 'Local model ready'));
   } catch (error) {
     if (stopRequested) writer.stop(); else await writer.finish();
     const partial = writer.text;
@@ -1086,9 +1124,9 @@ elements.form.addEventListener('submit', async (event) => {
     const isToolError = toolsAvailable.length > 0 && /timer|calculator|expression|calculate|notifications/i.test(error.message);
     const isContextError = /context|shorten it/i.test(error.message);
     const isStorageError = /chat history|saved chat|save chat|delete this chat/i.test(error.message);
-    showPetBubble(isToolError ? 'I had trouble using that tool.' : isContextError ? 'That message is too large for my context.' : isStorageError ? 'I couldn’t save this chat.' : 'I can’t reach my local model yet.', 5000);
+    showPetBubble(isToolError ? 'I had trouble using that tool.' : isContextError ? 'That message is too large for my context.' : isStorageError ? 'I couldn’t save this chat.' : config.modelProvider === 'deepSeek' ? 'Check your DeepSeek connection in Settings.' : 'I can’t reach my local model yet.', 5000);
     petEvent('error', 2400);
-    setConnection(false, isToolError ? 'Tool needs attention' : isContextError ? 'Shorten the message' : isStorageError ? 'Chat storage needs attention' : 'Check local server');
+    setConnection(false, isToolError ? 'Tool needs attention' : isContextError ? 'Shorten the message' : isStorageError ? 'Chat storage needs attention' : config.modelProvider === 'deepSeek' ? 'Check DeepSeek connection' : 'Check local server');
     }
   } finally {
     await refreshContextMeter();
@@ -1201,7 +1239,7 @@ document.addEventListener('keydown', (event) => {
 });
 elements.detect.addEventListener('click', () => refreshModels());
 elements.endpoint.addEventListener('change', () => {
-  elements.modelTokenStatus.textContent = '';
+  void refreshModelTokenStatus();
   refreshModels();
 });
 elements.modelProvider.addEventListener('change', () => {
@@ -1212,7 +1250,7 @@ elements.configureModelToken.addEventListener('click', async () => {
   const connection = draftModelConnection();
   try {
     if (await companion.configureModelToken(connection)) {
-      elements.modelTokenStatus.textContent = 'Token settings updated in this Mac’s Keychain.';
+      await refreshModelTokenStatus();
       await refreshModels();
     }
   } catch (error) {

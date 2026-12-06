@@ -133,13 +133,13 @@
           <div class="tips-top"><div><p class="eyebrow">A LITTLE HELP</p><h2 id="tips-title">Tips &amp; capabilities</h2></div><button class="icon-button" id="tips-close" aria-label="Close tips">×</button></div>
           <p class="tips-intro">Ask naturally, or use the controls in the chat.</p>
           <ul class="tips-list">
-            <li><strong>Chat locally.</strong> Start a local model in Bionic or LM Studio; choose it in Settings. Your messages and saved chats stay on this Mac.</li>
+            <li><strong>Chat locally.</strong> Start a local model in Bionic, LM Studio, or Ollama and choose it in Settings. DeepSeek is also available as an online provider.</li>
             <li><strong>Ask about a file.</strong> Drop a file onto the window, or use ＋ → Add a file. Supports PDF, Word (.doc/.docx), PowerPoint (.ppt/.pptx), Excel (.xlsx), RTF, text, Markdown, CSV, TSV and common images up to 20 MB. Questions use local excerpts. Images need a vision-capable model for visual details.</li>
             <li><strong>Document limits.</strong> PDFs examine up to 200 pages and attempt on-device text recognition on up to 50 scanned pages; results depend on legibility. PowerPoint extracts slide text, not embedded images or charts; older .ppt slide boundaries may be incomplete. Excel uses stored cell values and may show formulas without cached results; it does not recalculate or interpret charts and formatting. Long documents use selected excerpts.</li>
             <li><strong>Search a folder.</strong> Use ＋ → Choose a folder, then ask about its documents. Local keyword search checks up to 200 supported files of at most 2 MB each; images and scanned pages are skipped. Attach a scanned PDF directly to try text recognition. Clear removes the selection.</li>
             <li><strong>Look at my screen.</strong> Choose a display or selected area, or click Choose app/window to list open applications and windows. Choose a source, click the screen button, then ask your question. The button stays highlighted while the capture is ready; click it again or Clear to discard it. The capture is used once and then discarded. macOS may request Screen Recording permission.</li>
             <li><strong>Stop and moods.</strong> Stop a reply while Pikachu is working; the visible mood reflects your interactions and the result.</li>
-            <li><strong>Chat memory.</strong> Older turns are summarized locally when a conversation approaches its context limit; the full chat remains in history.</li>
+            <li><strong>Chat memory.</strong> The selected model summarizes older turns when a conversation approaches its context limit; the full chat remains in history.</li>
             <li><strong>Timers and stopwatch.</strong> Ask “set a timer for an hour” or “start a stopwatch.” Live clocks appear in Timer; cancel individual timers or pause and reset the stopwatch. macOS notifications can alert you when a timer ends.</li>
             <li><strong>Pomodoro.</strong> Open Pomodoro to set focus and break lengths, or ask “start a 25 minute Pomodoro.” Start, pause or reset; Pikachu gives a gentle reminder when each phase finishes. Start each break when you’re ready.</li>
             <li><strong>Pet routines.</strong> Pikachu can greet you in the morning and celebrate completed timers or an “I get it” moment. Use Celebrate for a cheer anytime; choose the fireworks and routine settings in Pet settings.</li>
@@ -159,17 +159,18 @@
           <input class="text-field" id="pet-name" maxlength="32" />
           <label class="field-label" for="user-name">Your name (optional)</label>
           <input class="text-field" id="user-name" maxlength="32" />
-          <label class="field-label" for="model-provider">Model server</label>
+          <label class="field-label" for="model-provider">Model provider</label>
           <select class="text-field" id="model-provider">
             <option value="bionic">Bionic</option>
             <option value="lmStudio">LM Studio</option>
             <option value="ollama">Ollama</option>
+            <option value="deepSeek">DeepSeek API</option>
             <option value="custom">Custom local server</option>
           </select>
-          <label class="field-label" for="api-endpoint">Local API address</label>
+          <label class="field-label" id="api-endpoint-label" for="api-endpoint">Local API address</label>
           <input class="text-field" id="api-endpoint" spellcheck="false" placeholder="http://127.0.0.1:1234/v1" />
           <p class="field-hint" id="provider-hint"></p>
-          <div id="model-token-settings" hidden>
+          <div class="model-token-panel" id="model-token-settings" hidden>
             <button class="secondary-button" id="configure-model-token" type="button">Manage API token…</button>
             <p class="field-hint" id="model-token-status" role="status"></p>
           </div>

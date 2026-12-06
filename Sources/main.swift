@@ -33,6 +33,7 @@ enum ModelProvider: String, Codable, CaseIterable {
     case bionic
     case lmStudio
     case ollama
+    case deepSeek
     case custom
 
     var label: String {
@@ -40,23 +41,31 @@ enum ModelProvider: String, Codable, CaseIterable {
         case .bionic: return "Bionic"
         case .lmStudio: return "LM Studio"
         case .ollama: return "Ollama"
+        case .deepSeek: return "DeepSeek API"
         case .custom: return "Custom"
         }
     }
 
     var defaultEndpoint: String {
-        let port = self == .bionic ? 1235 : self == .ollama ? 11434 : 1234
-        return "http://127.0.0.1:\(port)/v1"
+        switch self {
+        case .bionic: return "http://127.0.0.1:1235/v1"
+        case .lmStudio, .custom: return "http://127.0.0.1:1234/v1"
+        case .ollama: return "http://127.0.0.1:11434/v1"
+        case .deepSeek: return "https://api.deepseek.com"
+        }
     }
 
-    var supportsToken: Bool { self == .lmStudio || self == .ollama }
+    var supportsToken: Bool { self == .lmStudio || self == .ollama || self == .deepSeek }
+    var requiresToken: Bool { self == .deepSeek }
+    var usesCloudAPI: Bool { self == .deepSeek }
 
     static func infer(from endpoint: String) -> Self {
         switch URLComponents(string: endpoint)?.port {
         case 1235: return .bionic
         case 1234: return .lmStudio
         case 11434: return .ollama
-        default: return .custom
+        default:
+            return URLComponents(string: endpoint)?.host?.lowercased() == "api.deepseek.com" ? .deepSeek : .custom
         }
     }
 }
@@ -206,7 +215,7 @@ enum LocalAPIError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalidAddress:
-            return "For privacy, enter an HTTP API address on this computer, such as http://127.0.0.1:1234/v1."
+            return "Choose DeepSeek API for its official HTTPS address, or enter a loopback HTTP address for a local server, such as http://127.0.0.1:1234/v1."
         case .server(let message):
             return message
         case .noModel:
@@ -319,6 +328,7 @@ private struct ScreenCaptureContext {
 private enum ScreenCaptureIssue: LocalizedError {
     case permission
     case unsupportedOS
+    case localModelRequired
     case noDisplay
     case capture(String)
     case recognition(String)
@@ -329,6 +339,8 @@ private enum ScreenCaptureIssue: LocalizedError {
             return "Screen Recording permission is off. Open System Settings → Privacy & Security → Screen Recording and enable Little Companion. If you just enabled it, quit and reopen the app, then try again."
         case .unsupportedOS:
             return "Screen awareness needs macOS 14 or later. Chat is still available without screen context."
+        case .localModelRequired:
+            return "Screen awareness is disabled for DeepSeek API so screen content stays on this Mac. Switch to Bionic, LM Studio, or Ollama to use screen context. Chat can continue without it."
         case .noDisplay:
             return "No screen or frontmost app window is available to capture. Chat is still available without screen context."
         case .capture(let message):
@@ -699,8 +711,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         window.backgroundColor = NSColor(srgbRed: 0.982, green: 0.976, blue: 0.957, alpha: 1)
         window.hasShadow = true
         window.isMovableByWindowBackground = false
-        window.level = .floating
-        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        window.level = .normal
+        window.collectionBehavior = []
         window.contentView = webView
         window.center()
         window.makeKeyAndOrderFront(nil)
@@ -792,6 +804,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             let connection = try requestedConnection(payload)
             guard connection.provider.supportsToken else { throw LocalAPIError.invalidAddress }
             return try configureModelToken(connection)
+        case "model-token:status":
+            let connection = try requestedConnection(payload)
+            guard connection.provider.supportsToken else { return ["saved": false] }
+            return ["saved": try ModelTokenStore(connection: connection).read() != nil]
         case "speech:capabilities":
             return speechCapabilities()
         case "speech:settings:save":
@@ -1040,20 +1056,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private func requestedConnection(_ payload: Any?) throws -> LocalModelConnection {
         let current = readConfig().connection
         let values = payload as? [String: Any]
-        let endpoint = try normalizedBase(values?["endpoint"] as? String ?? payload as? String ?? current.endpoint)
+        let rawEndpoint = values?["endpoint"] as? String ?? payload as? String ?? current.endpoint
         let provider = (values?["modelProvider"] as? String).flatMap(ModelProvider.init(rawValue:))
-            ?? (endpoint == current.endpoint ? current.provider : ModelProvider.infer(from: endpoint))
+            ?? (rawEndpoint == current.endpoint ? current.provider : ModelProvider.infer(from: rawEndpoint))
+        let endpoint = try normalizedBase(rawEndpoint, provider: provider)
         return LocalModelConnection(provider: provider, endpoint: endpoint)
     }
 
     private func configureModelToken(_ connection: LocalModelConnection) throws -> Bool {
         let alert = NSAlert()
         alert.messageText = "\(connection.provider.label) API token"
-        alert.informativeText = "This token is stored in this Mac’s Keychain and used for \(connection.endpoint). Use an empty field and Remove token to clear the saved token."
+        alert.informativeText = connection.provider == .deepSeek
+            ? "This key stays in this Mac’s Keychain and is sent only to api.deepseek.com when you use DeepSeek. Use an empty field and Remove token to clear it."
+            : "This token is stored in this Mac’s Keychain and used for \(connection.endpoint). Use an empty field and Remove token to clear the saved token."
         alert.addButton(withTitle: "Save token")
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Remove token")
         let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 330, height: 24))
+        if connection.provider == .deepSeek { field.placeholderString = "DeepSeek API key" }
         alert.accessoryView = field
         alert.window.initialFirstResponder = field
         defer { field.stringValue = "" }
@@ -1286,12 +1306,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         webView.evaluateJavaScript("window.__companionSpeechEvent(\(json));")
     }
 
-    private func normalizedBase(_ input: String) throws -> String {
+    private func normalizedBase(_ input: String, provider: ModelProvider) throws -> String {
         guard var parts = URLComponents(string: input.trimmingCharacters(in: .whitespacesAndNewlines)),
-              parts.scheme?.lowercased() == "http",
               let host = parts.host?.lowercased(),
-              ["localhost", "127.0.0.1", "::1", "[::1]"].contains(host),
               parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil else {
+            throw LocalAPIError.invalidAddress
+        }
+        if provider == .deepSeek {
+            guard parts.scheme?.lowercased() == "https", host == "api.deepseek.com",
+                  parts.port == nil || parts.port == 443, parts.path.isEmpty || parts.path == "/" else {
+                throw LocalAPIError.invalidAddress
+            }
+            return provider.defaultEndpoint
+        }
+        guard parts.scheme?.lowercased() == "http",
+              ["localhost", "127.0.0.1", "::1", "[::1]"].contains(host) else {
             throw LocalAPIError.invalidAddress
         }
         var path = parts.path
@@ -1305,13 +1334,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private func modelRequest(
         _ connection: LocalModelConnection, path: String, native: Bool = false, timeout: TimeInterval
     ) throws -> URLRequest {
-        let base = try normalizedBase(connection.endpoint)
+        let base = try normalizedBase(connection.endpoint, provider: connection.provider)
         guard var components = URLComponents(string: base) else { throw LocalAPIError.invalidAddress }
-        components.path = native ? "/" + path : components.path + "/" + path
+        components.path = native || connection.provider == .deepSeek ? "/" + path : components.path + "/" + path
         guard let url = components.url else { throw LocalAPIError.invalidAddress }
         var request = URLRequest(url: url, timeoutInterval: timeout)
-        if connection.provider.supportsToken,
-           let token = try ModelTokenStore(connection: .init(provider: connection.provider, endpoint: base)).read() {
+        let token = connection.provider.supportsToken
+            ? try ModelTokenStore(connection: .init(provider: connection.provider, endpoint: base)).read()
+            : nil
+        if connection.provider.requiresToken && token == nil {
+            throw LocalAPIError.server("Add your DeepSeek API key in Settings → Model provider → Manage API key.")
+        }
+        if let token {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
         return request
@@ -1371,6 +1405,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private func modelSupportsImageInput(connection: LocalModelConnection, model: String) async -> Bool {
+        if connection.provider == .deepSeek { return model == "deepseek-flash" }
         if connection.provider == .ollama {
             guard var request = try? modelRequest(connection, path: "api/show", native: true, timeout: 3) else { return false }
             request.httpMethod = "POST"
@@ -1411,7 +1446,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private func captureScreenContext(target: String, connection: LocalModelConnection, model: String) async throws -> ScreenCaptureContext {
-        _ = try normalizedBase(connection.endpoint) // Keep the complete screen path restricted to a loopback model server.
+        guard !connection.provider.usesCloudAPI else { throw ScreenCaptureIssue.localModelRequired }
+        _ = try normalizedBase(connection.endpoint, provider: connection.provider) // Keep screen context on a loopback model server.
         guard #available(macOS 14.0, *) else { throw ScreenCaptureIssue.unsupportedOS }
         if !CGPreflightScreenCaptureAccess() {
             guard CGRequestScreenCaptureAccess(), CGPreflightScreenCaptureAccess() else { throw ScreenCaptureIssue.permission }
@@ -1578,7 +1614,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     private func contextBudget(connection: LocalModelConnection, model: String) async -> ContextBudget {
         var windowTokens = fallbackContextWindowTokens
-        if connection.provider == .ollama {
+        if connection.provider == .deepSeek && ["deepseek-flash", "deepseek-v4-pro"].contains(model) {
+            // Current DeepSeek API model documentation lists a 1M-token context for both models.
+            windowTokens = 1_000_000
+        } else if connection.provider == .ollama {
             windowTokens = 4096
             if let request = try? modelRequest(connection, path: "api/ps", native: true, timeout: 2),
                let models = await modelJSON(request)?["models"] as? [[String: Any]],
@@ -1586,7 +1625,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                let loaded = entry["context_length"] as? Int, loaded > 0 {
                 windowTokens = loaded
             }
-        } else if let entry = await modelRegistryEntry(connection, model: model) {
+        } else if connection.provider != .deepSeek, let entry = await modelRegistryEntry(connection, model: model) {
             let maximum = entry["max_context_length"] as? Int
             let instances = entry["loaded_instances"] as? [[String: Any]] ?? []
             let instance = instances.first(where: { ($0["id"] as? String) == model }) ?? instances.first
@@ -1677,10 +1716,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         var screenRequestCompleted = false
         let clockCommand = hasStopwatchIntent(latestUserText) || hasPomodoroIntent(latestUserText) || hasTimerIntent(latestUserText)
         let pendingMatchesThisChat = pendingScreenChatID == chatID
-        if pendingMatchesThisChat && !clockCommand {
+        let config = readConfig()
+        if pendingMatchesThisChat && !clockCommand && !config.connection.provider.usesCloudAPI {
             screenContext = pendingScreenContext
             clearPendingScreenContext(emitEvent: false)
-        } else if !pendingMatchesThisChat && pendingScreenContext != nil {
+        } else if pendingScreenContext != nil && (!pendingMatchesThisChat || config.connection.provider.usesCloudAPI) {
             clearPendingScreenContext()
         }
         let localDocument = documentChatID == chatID ? selectedDocument : nil
@@ -1745,8 +1785,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         let translation = !screenRequested && !hasLocalContext
             ? translationRequest(from: latestUserText)
             : nil
-        let config = readConfig()
-        let availableModels = try await listModels(connection: config.connection)
+        let availableModels = config.model.isEmpty ? try await listModels(connection: config.connection) : []
         try Task.checkCancellation()
         let model = config.model.isEmpty ? (availableModels.first ?? "") : config.model
         guard !model.isEmpty else { throw LocalAPIError.noModel }
@@ -2396,6 +2435,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private func streamChat(model: String, messages: [[String: Any]], token: String?, connection: LocalModelConnection, temperature: Double = 0.75, timeout: TimeInterval = 180, maxTokens: Int? = nil, suppressHashtags: Bool = false) async throws -> String {
         try Task.checkCancellation()
         var requestBody: [String: Any] = ["model": model, "messages": messages, "temperature": temperature, "stream": true]
+        if connection.provider == .deepSeek { requestBody["thinking"] = ["type": "disabled"] }
         if let maxTokens { requestBody["max_tokens"] = maxTokens }
         var request = try modelRequest(connection, path: "chat/completions", timeout: timeout)
         request.httpMethod = "POST"
@@ -2406,10 +2446,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             (bytes, response) = try await localModelSession.bytes(for: request)
         } catch {
             try Task.checkCancellation()
+            let isDeepSeek = request.url?.host?.lowercased() == "api.deepseek.com"
             if (error as? URLError)?.code == .timedOut {
-                throw LocalAPIError.server("The local model took too long to respond. Check that it is loaded and try a shorter message.")
+                let service = isDeepSeek ? "DeepSeek" : "the local model"
+                throw LocalAPIError.server("\(service) took too long to respond. Try again or shorten the message.")
             }
-            throw LocalAPIError.server("Couldn't reach the local model. Start the selected server in Bionic, LM Studio, or Ollama, then check the address in Settings.")
+            let service = isDeepSeek ? "DeepSeek API" : "the local model server"
+            let nextStep = isDeepSeek
+                ? "Check your internet connection and DeepSeek API status."
+                : "Start the selected server in Bionic, LM Studio, or Ollama, then check the address in Settings."
+            throw LocalAPIError.server("Couldn’t reach \(service). \(nextStep)")
         }
         guard let http = response as? HTTPURLResponse else {
             throw LocalAPIError.server("The local model returned an invalid response.")
@@ -2472,8 +2518,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             return try await localModelSession.data(for: request)
         } catch {
             try Task.checkCancellation()
+            let isDeepSeek = request.url?.host?.lowercased() == "api.deepseek.com"
             if (error as? URLError)?.code == .timedOut {
-                throw LocalAPIError.server("The local model took too long to respond. Check that it is loaded and try a shorter message.")
+                let service = isDeepSeek ? "DeepSeek" : "local model"
+                throw LocalAPIError.server("The \(service) took too long to respond. Try again or shorten the message.")
+            }
+            if isDeepSeek {
+                throw LocalAPIError.server("Couldn’t reach DeepSeek API. Check your internet connection and DeepSeek API status.")
             }
             throw LocalAPIError.server("Couldn't reach the local model. Start the selected server in Bionic, LM Studio, or Ollama, then check the address in Settings.")
         }
@@ -2482,13 +2533,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private func check(response: URLResponse, data: Data) throws {
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let http = response as? HTTPURLResponse
+            let isDeepSeek = http?.url?.host?.lowercased() == "api.deepseek.com"
             if http?.statusCode == 401 || http?.statusCode == 403 {
+                if isDeepSeek {
+                    throw LocalAPIError.server("DeepSeek rejected the API key. Check the key and that your DeepSeek account has API access.")
+                }
                 throw LocalAPIError.server("The server rejected authentication. Check the API token and its permissions in Settings.")
             }
             let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             let error = payload?["error"] as? [String: Any]
             let message = error?["message"] as? String
-            throw LocalAPIError.server(message ?? "The local model server returned HTTP \(http?.statusCode ?? 0). Check its API address and model status.")
+            throw LocalAPIError.server(message ?? (isDeepSeek
+                ? "DeepSeek API returned HTTP \(http?.statusCode ?? 0). Check your API key, account, and selected model."
+                : "The local model server returned HTTP \(http?.statusCode ?? 0). Check its API address and model status."))
         }
     }
 
@@ -2564,6 +2621,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
           stopChat: () => call('pet:stop'),
           listModels: (connection) => call('models:list', connection),
           configureModelToken: (connection) => call('model-token:configure', connection),
+          modelTokenStatus: (connection) => call('model-token:status', connection),
           chat: (chatID, searchMode, enabledTools, translationLanguage, screenTarget, onChunk, onProgress) => call('pet:chat', { chatID, searchMode, enabledTools, translationLanguage, screenTarget }, onChunk, onProgress),
           attachFile: (name, data, chatID) => call('local:file', { name, data, chatID }),
           chooseFile: (chatID) => call('local:file:choose', chatID),
